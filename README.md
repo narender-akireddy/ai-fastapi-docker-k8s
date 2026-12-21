@@ -37,7 +37,8 @@ curl -s localhost:8000/metrics | grep http_requests_total
 The endpoints are `/predict` for one text, `/predict/batch` for up to 100 at
 once, and `/predict/explain`, which also returns the tokens that pushed the
 score toward the label it picked (`?top_k=` sets how many, 1–20, default 5).
-Inputs are capped at 2000 characters and blank text gets a 422. There's also
+Inputs are capped at 2000 characters, and blank or punctuation-only text
+(`!!!` and friends — nothing in it to score) gets a 422. There's also
 `/health` (process is up), `/ready` (model loaded), `/version`,
 `/model/info`, and `/metrics` in Prometheus format. Every response carries an
 `X-Request-ID` header — send your own and it echoes back, as long as it looks
@@ -83,23 +84,28 @@ made it into the cluster, i.e. the `kind load` step got skipped.
 pytest -q
 ```
 
-42 tests, all passing. They cover the predict endpoints and their edge cases
-(blank text, oversized inputs, batch limits, explain's `top_k` bounds), the
-metrics output, the request-id header (including malformed ids being
-replaced), and a couple of failure paths I cared about — for example, that
-an unhandled handler error still shows up as a 500 in the metrics instead of
-disappearing.
+50 tests, all passing. They cover the predict endpoints and their edge cases
+(blank and punctuation-only text, oversized inputs, batch limits, explain's
+`top_k` bounds), the metrics output, the request-id header (including
+malformed ids being replaced), and a couple of failure paths I cared about —
+for example, that an unhandled handler error still shows up as a 500 in the
+metrics instead of disappearing, and that a model blowing up mid-inference
+moves the predict error counter.
 
 ## Where to look in the code
 
 `app/main.py` is most of it. The interesting part is the middleware: it
 assigns the request id, counts requests by route template rather than raw
-path (raw paths would let any 404 scan create unbounded Prometheus series),
-tracks in-flight requests as a saturation signal, and makes sure handler
-exceptions get recorded as 500s before re-raising. The metrics go a bit
-beyond request counts — there's a confidence histogram and per-label
-prediction counts, which are cheap drift signals: if the label mix or the
-average confidence shifts suddenly, the input probably changed.
+path (raw paths would let any 404 scan create unbounded Prometheus series;
+invented HTTP methods collapse to `other` for the same reason), tracks
+in-flight requests as a saturation signal, and makes sure handler
+exceptions get recorded as 500s before re-raising. The one log line per
+request percent-encodes the path, so a `%20` in the request target can't
+split the line's key=value fields. The metrics go a bit beyond request
+counts — there's a confidence histogram and per-label prediction counts,
+which are cheap drift signals: if the label mix or the average confidence
+shifts suddenly, the input probably changed. `predict_errors_total` counts
+both not-ready rejections and failures during inference, per endpoint.
 
 `app/model.py` is the classifier. `explain()` multiplies TF-IDF values by the
 logistic-regression coefficients to rank tokens; that's the whole trick.

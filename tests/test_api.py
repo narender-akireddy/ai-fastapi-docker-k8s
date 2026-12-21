@@ -75,6 +75,34 @@ def test_explain_rejects_whitespace_only_text(client):
     assert r.status_code == 422
 
 
+def test_predict_rejects_text_without_letters_or_digits(client):
+    # punctuation/control-only text has no tokens to score; returning a
+    # 0.5-confidence coin flip would dress a client error up as a result
+    for junk in ["!!!", "---", "\x00\x01", "?!..."]:
+        r = client.post("/predict", json={"text": junk})
+        assert r.status_code == 422, junk
+
+
+def test_explain_rejects_text_without_letters_or_digits(client):
+    r = client.post("/predict/explain", json={"text": "!!!"})
+    assert r.status_code == 422
+
+
+def test_batch_rejects_punctuation_only_item(client):
+    r = client.post(
+        "/predict/batch", json={"texts": ["Great quality", "!!!"]}
+    )
+    assert r.status_code == 422
+
+
+def test_predict_accepts_digits_only_text(client):
+    # digits are content even when the model knows none of them; the
+    # honest answer is the ~0.5 unknown-words score, not a 422
+    r = client.post("/predict", json={"text": "12345"})
+    assert r.status_code == 200
+    assert 0.49 < r.json()["confidence"] < 0.51
+
+
 def test_predict_batch(client):
     r = client.post(
         "/predict/batch",
@@ -340,6 +368,41 @@ def test_predict_errors_total_counts_model_not_ready(client):
         main_module.model._pipeline = pipeline
 
 
+def test_predict_errors_total_counts_inference_failures(monkeypatch):
+    # a model that blows up mid-inference must move the same counter
+    # the not-ready path moves; otherwise the predict error signal
+    # stays flat through exactly the failures it exists to catch
+    from prometheus_client import REGISTRY
+
+    from app.main import model
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("model exploded")
+
+    monkeypatch.setattr(model, "predict", boom)
+    monkeypatch.setattr(model, "explain", boom)
+
+    def errors(endpoint: str) -> float:
+        return (
+            REGISTRY.get_sample_value(
+                "predict_errors_total", {"endpoint": endpoint}
+            )
+            or 0.0
+        )
+
+    before = {e: errors(e) for e in ("/predict", "/predict/batch", "/predict/explain")}
+    with TestClient(app, raise_server_exceptions=False) as c:
+        assert c.post("/predict", json={"text": "anything"}).status_code == 500
+        assert (
+            c.post("/predict/batch", json={"texts": ["one", "two"]}).status_code
+            == 500
+        )
+        assert c.post("/predict/explain", json={"text": "anything"}).status_code == 500
+    for endpoint, value in before.items():
+        # one increment per failed request, batch included
+        assert errors(endpoint) == value + 1
+
+
 def test_model_ready_gauge_reports_loaded(client):
     text = client.get("/metrics").text
     assert "model_ready 1.0" in text
@@ -352,6 +415,47 @@ def test_http_requests_total_uses_route_template_not_raw_path(client):
     assert 'endpoint="/definitely-not-a-route-xyz"' not in text
     assert 'endpoint="unmatched"' in text
     assert 'endpoint="/health"' in text  # real routes keep their template
+
+
+def test_http_requests_total_collapses_unknown_methods(client):
+    # extension methods would mint unbounded series, same as raw paths did
+    def count(method: str) -> float:
+        for line in client.get("/metrics").text.splitlines():
+            if (
+                line.startswith("http_requests_total{")
+                and f'method="{method}"' in line
+                and 'endpoint="/health"' in line
+                and 'status="405"' in line
+            ):
+                return float(line.rsplit(" ", 1)[1])
+        return 0.0
+
+    before = count("other")
+    assert client.request("BREW", "/health").status_code == 405
+    text = client.get("/metrics").text
+    assert 'method="BREW"' not in text
+    assert count("other") == before + 1
+
+
+def test_log_path_encodes_spaces_and_controls():
+    from app.main import _log_path
+
+    assert _log_path("/health") == "/health"
+    assert _log_path("/foo bar") == "/foo%20bar"
+    assert _log_path("/a\tb\nc\x1bd") == "/a%09b%0Ac%1Bd"
+    # very long paths are capped so one request can't flood the log
+    assert len(_log_path("/" + "x" * 500)) == 200
+
+
+def test_request_log_uses_encoded_path(client, caplog):
+    # a %20 in the request target decodes to a space in the path; the
+    # log line must keep its key=value shape instead of splitting there
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="inference"):
+        assert client.get("/foo%20bar").status_code == 404
+    assert "path=/foo%20bar" in caplog.text
+    assert "path=/foo bar" not in caplog.text
 
 
 def test_http_duration_histogram_uses_route_template(client):

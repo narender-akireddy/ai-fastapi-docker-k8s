@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse, Response
@@ -25,6 +26,23 @@ logger = logging.getLogger("inference")
 # (very long, spaces, punctuation soup) gets replaced with a fresh uuid
 # rather than polluting the logs.
 _REQUEST_ID_OK = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+# The method label has the same cardinality problem the endpoint label
+# had: servers accept extension methods, so a scanner could mint a new
+# http_requests_total series per invented method. Anything outside the
+# standard set collapses to "other" in metrics (logs keep the real one).
+_KNOWN_METHODS = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+)
+
+
+def _log_path(path: str) -> str:
+    # The decoded path can carry spaces and control characters from
+    # percent-encoding (%20, %09, ...). Logged raw, a space breaks the
+    # key=value shape of the log line and control characters can forge
+    # or garble lines in log viewers. Percent-encode for the log only;
+    # routing still sees the real path.
+    return quote(path, safe="/")[:200]
 
 model = SentimentModel()
 
@@ -66,7 +84,7 @@ INFLIGHT_REQUESTS = Gauge(
 )
 PREDICT_ERRORS = Counter(
     "predict_errors_total",
-    "Prediction requests rejected before inference, by endpoint",
+    "Prediction requests rejected or failed during inference, by endpoint",
     ["endpoint"],
 )
 
@@ -104,6 +122,7 @@ async def request_context(request: Request, call_next):
     """Attach a request id, count the request, and log one line per call."""
     incoming_id = request.headers.get("X-Request-ID", "")
     request_id = incoming_id if _REQUEST_ID_OK.match(incoming_id) else uuid.uuid4().hex
+    method_label = request.method if request.method in _KNOWN_METHODS else "other"
     started = time.perf_counter()
     # in-flight depth separates "slow model" from "too many callers"
     INFLIGHT_REQUESTS.inc()
@@ -115,14 +134,14 @@ async def request_context(request: Request, call_next):
         route = request.scope.get("route")
         endpoint = route.path if route is not None else "unmatched"
         REQUEST_COUNT.labels(
-            method=request.method, endpoint=endpoint, status="500"
+            method=method_label, endpoint=endpoint, status="500"
         ).inc()
         HTTP_DURATION.labels(endpoint=endpoint).observe(
             time.perf_counter() - started
         )
         logger.exception(
             "request_id=%s method=%s path=%s unhandled handler error",
-            request_id, request.method, request.url.path,
+            request_id, request.method, _log_path(request.url.path),
         )
         raise
     finally:
@@ -134,7 +153,7 @@ async def request_context(request: Request, call_next):
     route = request.scope.get("route")
     endpoint = route.path if route is not None else "unmatched"
     REQUEST_COUNT.labels(
-        method=request.method,
+        method=method_label,
         endpoint=endpoint,
         status=str(response.status_code),
     ).inc()
@@ -144,7 +163,7 @@ async def request_context(request: Request, call_next):
     )
     logger.info(
         "request_id=%s method=%s path=%s status=%s latency_ms=%s",
-        request_id, request.method, request.url.path,
+        request_id, request.method, _log_path(request.url.path),
         response.status_code, latency_ms,
     )
     return response
@@ -159,6 +178,12 @@ class PredictRequest(BaseModel):
         # min_length=1 alone lets whitespace-only strings through
         if not value.strip():
             raise ValueError("text must not be blank")
+        # punctuation/control-only text ("!!!", "\x00\x01") tokenizes to
+        # nothing and scores a coin-flip 0.5 off the intercept; that is
+        # a client error, not a prediction. Unknown *words* still pass:
+        # they are content the model just doesn't know.
+        if not any(ch.isalnum() for ch in value):
+            raise ValueError("text must contain at least one letter or digit")
         return value
 
 
@@ -179,6 +204,10 @@ class BatchPredictRequest(BaseModel):
         for value in values:
             if not value.strip():
                 raise ValueError("batch items must not be empty")
+            if not any(ch.isalnum() for ch in value):
+                raise ValueError(
+                    "batch items must contain at least one letter or digit"
+                )
             if len(value) > 2000:
                 raise ValueError("batch items must be at most 2000 characters")
         return values
@@ -253,7 +282,14 @@ def predict(req: PredictRequest, response: Response):
         raise HTTPException(status_code=503, detail="model not loaded")
     response.headers["X-Model-Version"] = MODEL_VERSION
     started = time.perf_counter()
-    label, confidence = model.predict(req.text)
+    try:
+        label, confidence = model.predict(req.text)
+    except Exception:
+        # the middleware counts the 500; this counter is the
+        # predict-specific signal an alert would watch, so it has to
+        # see inference failures too, not just not-ready rejections
+        PREDICT_ERRORS.labels(endpoint="/predict").inc()
+        raise
     latency = time.perf_counter() - started
     _record_prediction(label, confidence, latency, req.text)
     return PredictResponse(
@@ -273,19 +309,26 @@ def predict_batch(req: BatchPredictRequest, response: Response):
     PREDICT_BATCH_SIZE.observe(len(req.texts))
     batch_started = time.perf_counter()
     results = []
-    for text in req.texts:
-        started = time.perf_counter()
-        label, confidence = model.predict(text)
-        latency = time.perf_counter() - started
-        _record_prediction(label, confidence, latency, text)
-        results.append(
-            PredictResponse(
-                label=label,
-                confidence=round(confidence, 4),
-                model_version=MODEL_VERSION,
-                latency_ms=round(latency * 1000, 2),
+    try:
+        for text in req.texts:
+            started = time.perf_counter()
+            label, confidence = model.predict(text)
+            latency = time.perf_counter() - started
+            _record_prediction(label, confidence, latency, text)
+            results.append(
+                PredictResponse(
+                    label=label,
+                    confidence=round(confidence, 4),
+                    model_version=MODEL_VERSION,
+                    latency_ms=round(latency * 1000, 2),
+                )
             )
-        )
+    except Exception:
+        # one error count per failed request; items scored before the
+        # failure stay counted in predictions_total — they were scored,
+        # even though the caller never sees their results
+        PREDICT_ERRORS.labels(endpoint="/predict/batch").inc()
+        raise
     label_counts: dict[str, int] = {}
     for item in results:
         label_counts[item.label] = label_counts.get(item.label, 0) + 1
@@ -310,7 +353,11 @@ def predict_explain(
         raise HTTPException(status_code=503, detail="model not loaded")
     response.headers["X-Model-Version"] = MODEL_VERSION
     started = time.perf_counter()
-    label, confidence, tokens = model.explain(req.text, top_k=top_k)
+    try:
+        label, confidence, tokens = model.explain(req.text, top_k=top_k)
+    except Exception:
+        PREDICT_ERRORS.labels(endpoint="/predict/explain").inc()
+        raise
     latency = time.perf_counter() - started
     _record_prediction(label, confidence, latency, req.text)
     return ExplainResponse(
