@@ -9,9 +9,9 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.model import MODEL_VERSION, SentimentModel
 
@@ -129,8 +129,10 @@ async def request_context(request: Request, call_next):
     try:
         response = await call_next(request)
     except Exception:
-        # record the 500, then re-raise so Starlette builds the response;
-        # falling through would hit an unbound `response` below
+        # Build the 500 here instead of re-raising: Starlette's outer
+        # error handler would answer without the X-Request-ID header,
+        # which is exactly the response a caller needs it on to match
+        # their report to the log line below.
         route = request.scope.get("route")
         endpoint = route.path if route is not None else "unmatched"
         REQUEST_COUNT.labels(
@@ -143,7 +145,11 @@ async def request_context(request: Request, call_next):
             "request_id=%s method=%s path=%s unhandled handler error",
             request_id, request.method, _log_path(request.url.path),
         )
-        raise
+        response = JSONResponse(
+            status_code=500, content={"detail": "Internal Server Error"}
+        )
+        response.headers["X-Request-ID"] = request_id
+        return response
     finally:
         INFLIGHT_REQUESTS.dec()
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -169,21 +175,35 @@ async def request_context(request: Request, call_next):
     return response
 
 
+# The TF-IDF vectorizer's default token pattern only keeps runs of two
+# or more word characters, so text without one ("!!!", "a", "a b c")
+# tokenizes to nothing and would score a coin-flip 0.5 off the
+# intercept. That is a client error, not a prediction. Unknown *words*
+# still pass: they are content the model just doesn't know.
+_SCORABLE_TOKEN = re.compile(r"\b\w\w+\b")
+
+
+def _check_scorable(value: str, what: str) -> None:
+    if not value.strip():
+        raise ValueError(f"{what} must not be blank")
+    if not _SCORABLE_TOKEN.search(value):
+        raise ValueError(
+            f"{what} must contain at least one word of two or more characters"
+        )
+
+
 class PredictRequest(BaseModel):
+    # no optional fields exist, so an unknown key is always a client
+    # typo; ignoring it would answer a request the caller didn't send
+    model_config = ConfigDict(extra="forbid")
+
     text: str = Field(..., min_length=1, max_length=2000, description="Text to classify")
 
     @field_validator("text")
     @classmethod
-    def text_must_not_be_blank(cls, value: str) -> str:
+    def text_must_be_scorable(cls, value: str) -> str:
         # min_length=1 alone lets whitespace-only strings through
-        if not value.strip():
-            raise ValueError("text must not be blank")
-        # punctuation/control-only text ("!!!", "\x00\x01") tokenizes to
-        # nothing and scores a coin-flip 0.5 off the intercept; that is
-        # a client error, not a prediction. Unknown *words* still pass:
-        # they are content the model just doesn't know.
-        if not any(ch.isalnum() for ch in value):
-            raise ValueError("text must contain at least one letter or digit")
+        _check_scorable(value, "text")
         return value
 
 
@@ -195,6 +215,8 @@ class PredictResponse(BaseModel):
 
 
 class BatchPredictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     texts: list[str] = Field(..., min_length=1, max_length=100)
 
     @field_validator("texts")
@@ -202,12 +224,7 @@ class BatchPredictRequest(BaseModel):
     def items_must_be_valid(cls, values: list[str]) -> list[str]:
         # same per-item rules as single /predict
         for value in values:
-            if not value.strip():
-                raise ValueError("batch items must not be empty")
-            if not any(ch.isalnum() for ch in value):
-                raise ValueError(
-                    "batch items must contain at least one letter or digit"
-                )
+            _check_scorable(value, "batch items")
             if len(value) > 2000:
                 raise ValueError("batch items must be at most 2000 characters")
         return values

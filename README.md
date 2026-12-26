@@ -37,8 +37,10 @@ curl -s localhost:8000/metrics | grep http_requests_total
 The endpoints are `/predict` for one text, `/predict/batch` for up to 100 at
 once, and `/predict/explain`, which also returns the tokens that pushed the
 score toward the label it picked (`?top_k=` sets how many, 1–20, default 5).
-Inputs are capped at 2000 characters, and blank or punctuation-only text
-(`!!!` and friends — nothing in it to score) gets a 422. There's also
+Inputs are capped at 2000 characters, and text with nothing in it to score
+— blank, punctuation-only (`!!!`), or single letters only (`a b c`; the
+tokenizer drops one-character tokens) — gets a 422, as does a request body
+with an unknown field in it. There's also
 `/health` (process is up), `/ready` (model loaded), `/version`,
 `/model/info`, and `/metrics` in Prometheus format. Every response carries an
 `X-Request-ID` header — send your own and it echoes back, as long as it looks
@@ -84,13 +86,15 @@ made it into the cluster, i.e. the `kind load` step got skipped.
 pytest -q
 ```
 
-50 tests, all passing. They cover the predict endpoints and their edge cases
-(blank and punctuation-only text, oversized inputs, batch limits, explain's
-`top_k` bounds), the metrics output, the request-id header (including
-malformed ids being replaced), and a couple of failure paths I cared about —
-for example, that an unhandled handler error still shows up as a 500 in the
-metrics instead of disappearing, and that a model blowing up mid-inference
-moves the predict error counter.
+52 tests, all passing. They cover the predict endpoints and their edge cases
+(blank, punctuation-only, and single-letter text, unknown request fields,
+oversized inputs, batch limits, explain's `top_k` bounds), the metrics
+output, the request-id header (including malformed ids being replaced), and
+a couple of failure paths I cared about — for example, that an unhandled
+handler error still shows up as a 500 in the metrics instead of
+disappearing, with the request id on the response so it can be matched to
+the log line, and that a model blowing up mid-inference moves the predict
+error counter.
 
 ## Where to look in the code
 

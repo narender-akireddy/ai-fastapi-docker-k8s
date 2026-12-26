@@ -95,12 +95,46 @@ def test_batch_rejects_punctuation_only_item(client):
     assert r.status_code == 422
 
 
+def test_predict_rejects_text_with_no_scorable_token(client):
+    # the TF-IDF tokenizer drops single characters, so "a" / "a b c"
+    # tokenize to nothing just like "!!!" does and would score 0.5
+    for junk in ["a", "I", "1", "a b c"]:
+        r = client.post("/predict", json={"text": junk})
+        assert r.status_code == 422, junk
+    assert client.post(
+        "/predict/explain", json={"text": "a"}
+    ).status_code == 422
+    assert client.post(
+        "/predict/batch", json={"texts": ["Great quality", "a"]}
+    ).status_code == 422
+    # a single letter next to a real word is fine — "great" scores
+    r = client.post("/predict", json={"text": "a great product"})
+    assert r.status_code == 200
+
+
 def test_predict_accepts_digits_only_text(client):
     # digits are content even when the model knows none of them; the
     # honest answer is the ~0.5 unknown-words score, not a 422
     r = client.post("/predict", json={"text": "12345"})
     assert r.status_code == 200
     assert 0.49 < r.json()["confidence"] < 0.51
+
+
+def test_predict_rejects_unknown_fields(client):
+    # an unknown key is a client typo (there are no optional fields);
+    # silently ignoring it answers a request the caller didn't send
+    r = client.post(
+        "/predict", json={"text": "great product", "texxt": "oops"}
+    )
+    assert r.status_code == 422
+    r = client.post(
+        "/predict/explain", json={"text": "great product", "topk": 3}
+    )
+    assert r.status_code == 422
+    r = client.post(
+        "/predict/batch", json={"texts": ["great product"], "limit": 5}
+    )
+    assert r.status_code == 422
 
 
 def test_predict_batch(client):
@@ -513,8 +547,16 @@ def test_unhandled_handler_error_is_counted_as_500(monkeypatch):
         or 0.0
     )
     with TestClient(app, raise_server_exceptions=False) as c:
-        r = c.post("/predict", json={"text": "anything"})
+        r = c.post(
+            "/predict",
+            json={"text": "anything"},
+            headers={"X-Request-ID": "req-500-check"},
+        )
     assert r.status_code == 500
+    # the 500 is the response a caller quotes back, so it has to carry
+    # the request id that ties it to the error log line
+    assert r.headers["X-Request-ID"] == "req-500-check"
+    assert r.json() == {"detail": "Internal Server Error"}
     assert REGISTRY.get_sample_value("http_requests_total", labels) == before + 1
     assert (
         REGISTRY.get_sample_value(
