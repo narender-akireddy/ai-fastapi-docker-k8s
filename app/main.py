@@ -325,27 +325,29 @@ def predict_batch(req: BatchPredictRequest, response: Response):
     response.headers["X-Model-Version"] = MODEL_VERSION
     PREDICT_BATCH_SIZE.observe(len(req.texts))
     batch_started = time.perf_counter()
-    results = []
     try:
-        for text in req.texts:
-            started = time.perf_counter()
-            label, confidence = model.predict(text)
-            latency = time.perf_counter() - started
-            _record_prediction(label, confidence, latency, text)
-            results.append(
-                PredictResponse(
-                    label=label,
-                    confidence=round(confidence, 4),
-                    model_version=MODEL_VERSION,
-                    latency_ms=round(latency * 1000, 2),
-                )
-            )
+        predictions = model.predict_batch(req.texts)
     except Exception:
-        # one error count per failed request; items scored before the
-        # failure stay counted in predictions_total — they were scored,
-        # even though the caller never sees their results
+        # one error count per failed request; the batch scores in a
+        # single model call, so a failure counts nothing in
+        # predictions_total rather than a partial tally
         PREDICT_ERRORS.labels(endpoint="/predict/batch").inc()
         raise
+    batch_latency = time.perf_counter() - batch_started
+    # per-item latency is the batch time split evenly — items are
+    # scored together now, so there is no honest per-item timing
+    item_latency = batch_latency / len(req.texts)
+    results = []
+    for text, (label, confidence) in zip(req.texts, predictions):
+        _record_prediction(label, confidence, item_latency, text)
+        results.append(
+            PredictResponse(
+                label=label,
+                confidence=round(confidence, 4),
+                model_version=MODEL_VERSION,
+                latency_ms=round(item_latency * 1000, 2),
+            )
+        )
     label_counts: dict[str, int] = {}
     for item in results:
         label_counts[item.label] = label_counts.get(item.label, 0) + 1

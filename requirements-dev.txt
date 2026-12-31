@@ -1,0 +1,5 @@
+# Test-only deps live here so the Docker image (which installs
+# requirements.txt) doesn't ship pytest and httpx it never imports.
+-r requirements.txt
+httpx==0.28.1
+pytest==8.3.4

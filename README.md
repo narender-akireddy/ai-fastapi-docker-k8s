@@ -35,8 +35,10 @@ curl -s localhost:8000/metrics | grep http_requests_total
 ```
 
 The endpoints are `/predict` for one text, `/predict/batch` for up to 100 at
-once, and `/predict/explain`, which also returns the tokens that pushed the
-score toward the label it picked (`?top_k=` sets how many, 1–20, default 5).
+once (scored in a single model call, so per-item `latency_ms` there is the
+batch time split evenly), and `/predict/explain`, which also returns the
+tokens that pushed the score toward the label it picked (`?top_k=` sets how
+many, 1–20, default 5).
 Inputs are capped at 2000 characters, and text with nothing in it to score
 — blank, punctuation-only (`!!!`), or single letters only (`a b c`; the
 tokenizer drops one-character tokens) — gets a 422, as does a request body
@@ -83,10 +85,12 @@ made it into the cluster, i.e. the `kind load` step got skipped.
 ## Tests
 
 ```bash
+pip install -r requirements-dev.txt
 pytest -q
 ```
 
-52 tests, all passing. They cover the predict endpoints and their edge cases
+53 tests, all passing. (The test-only deps — pytest and httpx — live in
+`requirements-dev.txt` so the Docker image doesn't ship them.) They cover the predict endpoints and their edge cases
 (blank, punctuation-only, and single-letter text, unknown request fields,
 oversized inputs, batch limits, explain's `top_k` bounds), the metrics
 output, the request-id header (including malformed ids being replaced), and

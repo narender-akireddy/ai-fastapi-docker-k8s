@@ -97,11 +97,20 @@ class SentimentModel:
         }
 
     def predict(self, text: str) -> tuple[str, float]:
+        return self.predict_batch([text])[0]
+
+    def predict_batch(self, texts: list[str]) -> list[tuple[str, float]]:
         if self._pipeline is None:
             raise RuntimeError("model not loaded")
-        probs = self._pipeline.predict_proba([text])[0]
-        idx = int(probs.argmax())
-        return LABELS[idx], float(probs[idx])
+        # one vectorizer pass for the whole batch instead of one per
+        # text — the per-call overhead dominated at batch sizes near
+        # the 100-item cap
+        all_probs = self._pipeline.predict_proba(texts)
+        results = []
+        for probs in all_probs:
+            idx = int(probs.argmax())
+            results.append((LABELS[idx], float(probs[idx])))
+        return results
 
     def explain(self, text: str, top_k: int = 5) -> tuple[str, float, list[dict]]:
         """Predict, plus the tokens that pushed the score toward the label.

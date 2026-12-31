@@ -414,6 +414,7 @@ def test_predict_errors_total_counts_inference_failures(monkeypatch):
         raise RuntimeError("model exploded")
 
     monkeypatch.setattr(model, "predict", boom)
+    monkeypatch.setattr(model, "predict_batch", boom)
     monkeypatch.setattr(model, "explain", boom)
 
     def errors(endpoint: str) -> float:
@@ -586,3 +587,23 @@ def test_batch_response_reports_count_and_total_latency(client):
     assert body["total_latency_ms"] + 1.0 >= sum(
         item["latency_ms"] for item in body["results"]
     )
+
+
+def test_predict_batch_matches_single_predictions(client):
+    # the batch endpoint scores in one vectorized model call; results
+    # must match what /predict says for the same texts, in order
+    texts = [
+        "I love this product, it works perfectly",
+        "Terrible quality, broke after one day",
+        "Works like a charm, very satisfied",
+    ]
+    singles = [
+        client.post("/predict", json={"text": t}).json() for t in texts
+    ]
+    batch = client.post("/predict/batch", json={"texts": texts}).json()
+    assert [r["label"] for r in batch["results"]] == [
+        s["label"] for s in singles
+    ]
+    assert [r["confidence"] for r in batch["results"]] == [
+        s["confidence"] for s in singles
+    ]
